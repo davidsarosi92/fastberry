@@ -3,7 +3,7 @@
 Drop ``FastJSONRenderer`` onto a view (or set it globally) and return a raw
 queryset / model instance from the view. If the underlying model is registered
 with :func:`fastberry.rest.fast_rest`, the response is serialized via the fast
-``.values()``-based path and encoded with ``orjson``. Anything else falls back
+``.values()``-based path and encoded with ``meteorjson``. Anything else falls back
 to DRF's normal JSON rendering.
 
 This keeps the optional DRF dependency out of ``fastberry.rest`` itself; import

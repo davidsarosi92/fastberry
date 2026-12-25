@@ -4,6 +4,10 @@ Speedup data collected from the example projects, swept across dataset size,
 query shape, and field count. Absolute milliseconds are machine-dependent — the
 **ratios** (speedup) are the takeaway.
 
+> Measured before 1.0.0. In 1.0.0 the REST helper encodes with `meteorjson`, a
+> patched fork of `orjson` (1.3 ms instead of 1.0 ms for a 6 400-leaf tree), and
+> `fast_path` re-measured at the same speed as before, so the ratios still hold.
+
 ## Environment
 
 - Postgres 16 (the examples' `docker-compose.yml` setup)

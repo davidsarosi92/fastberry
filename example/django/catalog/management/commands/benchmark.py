@@ -7,7 +7,7 @@ reports wall time + query count for each:
 
   1. DRF nested ModelSerializer, no prefetch  (the naive N+1 baseline)
   2. DRF nested ModelSerializer, with prefetch
-  3. fastberry.rest (auto-derived @fast_rest schema)
+  3. fastberry.rest, with FastRest classes declaring the same fields
 
 Run `python manage.py seed` first.
 """
@@ -21,7 +21,8 @@ from django.test.utils import CaptureQueriesContext
 from rest_framework import serializers
 
 from catalog.models import House, Product, Space, Stock
-from fastberry.rest import get_schema_for_model
+from catalog.schemas import ProductRest
+from fastberry.rest import FastRest
 
 # --- DRF nested serializers (the thing we are comparing against) ------------
 
@@ -56,12 +57,38 @@ class HouseSerializer(serializers.ModelSerializer):
         fields = ["id", "name", "address", "spaces"]
 
 
+# --- the same tree in fastberry.rest ------------------------------------------
+
+
+class StockRest(FastRest):
+    product = ProductRest()
+
+    class Meta:
+        model = Stock
+        fields = ["id", "title", "amount", "price"]
+
+
+class SpaceRest(FastRest):
+    stocks = StockRest(many=True)
+
+    class Meta:
+        model = Space
+        fields = ["id", "name"]
+
+
+class HouseRest(FastRest):
+    spaces = SpaceRest(many=True)
+
+    class Meta:
+        model = House
+        fields = ["id", "name", "address"]
+
+
 def _measure(label, fn):
     reset_queries()
-    with CaptureQueriesContext(connection) as ctx:
-        # best of 3
-        best = float("inf")
-        for _ in range(3):
+    best = float("inf")
+    for _ in range(3):  # best of 3
+        with CaptureQueriesContext(connection) as ctx:
             start = time.perf_counter()
             fn()
             best = min(best, time.perf_counter() - start)
@@ -78,8 +105,7 @@ def _drf_prefetch():
 
 
 def _fastberry():
-    schema = get_schema_for_model(House)
-    schema.serialize_json(House.objects.all())
+    HouseRest.serialize_json(House.objects.all())
 
 
 class Command(BaseCommand):

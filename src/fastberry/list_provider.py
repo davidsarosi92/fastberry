@@ -26,18 +26,33 @@ from __future__ import annotations
 
 from typing import Any
 
+# Distinct plans kept per provider. A host normally has one per model; the bound
+# only matters if it generates plans dynamically (e.g. per user permissions).
+_MAX_CACHED_SCHEMAS = 256
+
 
 class ListProvider:
-    """Compiles field plans to FastRest schemas (cached per model) and serializes."""
+    """Compiles field plans to FastRest schemas and serializes pages from them.
+
+    Schemas are cached by the *whole* plan, not just the model: two plans for the
+    same model (say, a full and a restricted column set) never share a schema.
+    """
 
     def __init__(self) -> None:
-        self._cache: dict[type, Any] = {}
+        self._cache: dict[tuple[Any, ...], Any] = {}
 
     def serialize_page(self, plan: Any, source: Any) -> list[dict[str, Any]]:
+        """Serialize ``source`` (a queryset) to rows shaped by ``plan``."""
         return self._schema_for(plan).serialize(source)
 
     def _schema_for(self, plan: Any) -> Any:
-        cached = self._cache.get(plan.model)
+        key = (
+            plan.model,
+            tuple(plan.scalar_fields),
+            tuple(tuple(fk) for fk in plan.fk_labels),
+            tuple(tuple(m2m) for m2m in plan.m2m_labels),
+        )
+        cached = self._cache.get(key)
         if cached is not None:
             return cached
 
@@ -52,5 +67,7 @@ class ListProvider:
             "Meta", (), {"model": plan.model, "fields": list(plan.scalar_fields)}
         )
         schema = FastRestMeta(f"_ListProvider{plan.model.__name__}", (FastRest,), namespace)
-        self._cache[plan.model] = schema
+        if len(self._cache) >= _MAX_CACHED_SCHEMAS:
+            self._cache.clear()
+        self._cache[key] = schema
         return schema

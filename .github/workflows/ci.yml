@@ -5,6 +5,9 @@ on:
     branches: [master, main]
   pull_request:
 
+permissions:
+  contents: read
+
 jobs:
   lint:
     runs-on: ubuntu-latest
@@ -71,6 +74,107 @@ jobs:
 
       - name: Run tests
         run: python -m pytest -q --cov=fastberry --cov-report=term-missing
+
+  compat:
+    # `test` always gets the newest release of each framework. This covers the
+    # older ones we promise to support (Django 4.2 and 5.2 LTS, and the minimum
+    # version of every dependency). The sets are defined in noxfile.py.
+    name: compat (${{ matrix.deps }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        deps: [minimum, django42, django52]
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0  # hatch-vcs needs full history/tags to compute the version
+
+      - name: Set up Python
+        uses: actions/setup-python@v6
+        with:
+          python-version: "3.11"
+
+      - name: Install nox
+        run: python -m pip install --upgrade pip nox
+
+      - name: Run tests
+        run: nox -s "compat(${{ matrix.deps }})"
+
+  examples:
+    # Runs the example projects the way a user would: real models.py, migrations
+    # and a real Postgres. Catches what the in-memory suite cannot.
+    name: example (${{ matrix.example }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - example: django
+            extra: rest
+          - example: strawberry_django
+            extra: graphql
+          - example: fastapi
+            extra: sqlalchemy
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_DB: fastberry
+          POSTGRES_USER: fastberry
+          POSTGRES_PASSWORD: fastberry
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U fastberry"
+          --health-interval 2s --health-timeout 3s --health-retries 20
+    defaults:
+      run:
+        working-directory: example/${{ matrix.example }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0  # hatch-vcs needs full history/tags to compute the version
+
+      - name: Set up Python
+        uses: actions/setup-python@v6
+        with:
+          python-version: "3.13"
+
+      - name: Install the example
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install "../..[${{ matrix.extra }}]" -r requirements.txt
+
+      - name: Seed and benchmark (Django)
+        if: matrix.example != 'fastapi'
+        run: |
+          python manage.py check
+          python manage.py makemigrations catalog
+          python manage.py migrate --noinput
+          python manage.py seed --houses 5 --spaces 2 --stocks 3
+          python manage.py benchmark
+
+      - name: Request every endpoint (Django REST)
+        if: matrix.example == 'django'
+        run: |
+          python manage.py runserver --noreload 8000 &
+          for path in houses/ houses/1/ stocks/ products/ plain-stocks/; do
+            curl -sSf --retry 15 --retry-delay 1 --retry-connrefused \
+              "http://localhost:8000/$path" | tee body.json | head -c 300; echo
+            python -m json.tool body.json > /dev/null
+            if grep -q cost_secret body.json; then echo "cost_secret leaked"; exit 1; fi
+          done
+
+      - name: Seed, benchmark and request every endpoint (FastAPI)
+        if: matrix.example == 'fastapi'
+        run: |
+          python -m app.seed 5 2 3
+          python -m app.benchmark
+          uvicorn app.main:app --port 8000 &
+          for path in houses houses/1 stocks; do
+            curl -sSf --retry 15 --retry-delay 1 --retry-connrefused \
+              "http://localhost:8000/$path" | python -m json.tool > /dev/null
+          done
 
   isolation:
     # Guards the dependency decoupling: each optional extra must install only

@@ -1,16 +1,16 @@
 # fastberry examples
 
-Three self-contained projects, one per ecosystem fastberry targets. Each has its
+Four self-contained projects, one per stack fastberry targets. Each has its
 own folder, its own `docker-compose.yml`, and a benchmark.
 
 | Example | Stack | fastberry features |
 | --- | --- | --- |
 | [`strawberry/`](strawberry) | Pure Strawberry GraphQL (no DB, in-memory) | `fast_path`, `FastPathExtension` — wiring/API only |
-| [`django/`](django) | Django + DRF REST (Postgres) | `fastberry.rest`: `@fast_rest` (explicit + `depth` auto-derive), hand-written `FastRest` + `register_schema`, `FastJSONRenderer` |
+| [`django/`](django) | Django + DRF REST (Postgres) | `fastberry.rest`: `@fast_rest` (explicit fields + `depth` auto-derive), hand-written `FastRest` + `register_schema`, `FastJSONRenderer` |
 | [`strawberry_django/`](strawberry_django) | strawberry-django GraphQL (Postgres) | `fast_strawberry_django.type`, `@fast_schema`, `FastPathExtension` — the real speedup |
 | [`fastapi/`](fastapi) | FastAPI + SQLAlchemy (Postgres) | `fastberry.rest` on the **SQLAlchemy** backend — same `FastRest`, no DRF |
 
-All three use the same domain shape — **House → Space → Stock → Product** — so
+All four use the same domain shape — **House → Space → Stock → Product** — so
 the schemas line up across examples.
 
 📊 See [`BENCHMARKS.md`](BENCHMARKS.md) for measured speedups swept across

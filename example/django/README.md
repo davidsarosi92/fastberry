@@ -7,7 +7,7 @@ What's shown:
 
 | File | fastberry feature |
 | --- | --- |
-| [`catalog/models.py`](catalog/models.py) | `@fast_rest(depth=3)` (auto-derive) and `@fast_rest(fields=[...])` (explicit) |
+| [`catalog/models.py`](catalog/models.py) | `@fast_rest(depth=2)` (auto-derive) and `@fast_rest(fields=[...])` (explicit) |
 | [`catalog/schemas.py`](catalog/schemas.py) | hand-written `FastRest` + `register_schema` |
 | [`config/settings.py`](config/settings.py) | `FastJSONRenderer` set globally via `DEFAULT_RENDERER_CLASSES` |
 | [`catalog/views.py`](catalog/views.py) | views return raw querysets/instances — no serializer wiring |
@@ -15,7 +15,7 @@ What's shown:
 
 Endpoints:
 
-- `GET /houses/` — full tree, auto-derived (`depth=3`)
+- `GET /houses/` — houses with spaces and stocks, auto-derived (`depth=2`)
 - `GET /houses/<id>/` — single instance (`serialize_obj_json`)
 - `GET /stocks/` — explicit field list (only declared columns)
 - `GET /products/` — hand-written `ProductRest` (omits `cost_secret`)
@@ -23,9 +23,10 @@ Endpoints:
   safely for unregistered data
 
 > **Security note.** `@fast_rest(depth=...)` auto-derive emits *every* field at
-> each expanded level. `Product.cost_secret` therefore appears in the nested
-> `/houses/` tree. On models with sensitive columns prefer the explicit
-> `fields=[...]` form (see `Stock`) or a hand-written `FastRest` (see `Product`).
+> each expanded level, unless the related model has an explicit schema of its
+> own, which is then reused. Give every model with sensitive columns one: the
+> `fields=[...]` form (see `Stock`) or a hand-written `FastRest` (see `Product`,
+> which keeps `cost_secret` out of every response).
 
 ## Run with docker-compose
 

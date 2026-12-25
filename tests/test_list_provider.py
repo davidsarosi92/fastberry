@@ -77,11 +77,26 @@ def test_provider_serializes_plan(data):
     assert rows["B"]["tags"] == []
 
 
-def test_provider_caches_schema_per_model(data):
+def test_provider_caches_schema_per_plan(data):
     p = ListProvider()
-    plan = _plan()
-    p.serialize_page(plan, LPStock.objects.all())
-    assert plan.model in p._cache
-    schema_first = p._cache[plan.model]
-    p.serialize_page(plan, LPStock.objects.all())
-    assert p._cache[plan.model] is schema_first  # not rebuilt
+    assert p._schema_for(_plan()) is p._schema_for(_plan())  # equal plans share one
+
+
+def test_plans_for_same_model_do_not_share_columns(data):
+    p = ListProvider()
+    p.serialize_page(_plan(), LPStock.objects.all())
+    restricted = SimpleNamespace(
+        model=LPStock, pk_name="id", scalar_fields=["id"], fk_labels=[], m2m_labels=[]
+    )
+    rows = p.serialize_page(restricted, LPStock.objects.all())
+    assert all(set(r) == {"id"} for r in rows)
+
+
+def test_cache_is_bounded(data, monkeypatch):
+    monkeypatch.setattr("fastberry.list_provider._MAX_CACHED_SCHEMAS", 2)
+    p = ListProvider()
+    for cap in range(5):
+        plan = _plan()
+        plan.m2m_labels = [("tags", "name", cap)]
+        p._schema_for(plan)
+    assert len(p._cache) <= 2

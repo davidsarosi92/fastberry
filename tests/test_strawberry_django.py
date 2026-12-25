@@ -6,7 +6,7 @@ from django.db import models
 pytest.importorskip("strawberry_django")
 
 from fastberry import strawberry_django as fast_sd
-from fastberry.fastpath import FastPathExtension
+from fastberry.fastpath import _MARKER
 from fastberry.strawberry_django import fast_schema
 
 
@@ -28,8 +28,8 @@ def test_wrapper_applies_both_decorators():
     defn = WrapStockType.__strawberry_definition__
     assert defn is not None
 
-    # fast_path ran -> the GraphQL type name is registered for fast resolution
-    assert defn.name in FastPathExtension._fast_path_type_names
+    # fast_path ran -> the type is marked for fast resolution
+    assert _MARKER in vars(WrapStockType)
 
 
 def test_wrapper_forwards_kwargs():
@@ -68,7 +68,7 @@ def test_fast_schema_generates_and_fast_paths():
     names = {f.name for f in defn.fields}
     assert {"id", "title", "amount"} <= names
     assert defn.name == "GenStockDecoratedType"
-    assert defn.name in FastPathExtension._fast_path_type_names
+    assert _MARKER in vars(gql)
 
 
 def test_fast_schema_explicit_fields_and_name():

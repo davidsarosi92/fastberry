@@ -23,11 +23,14 @@ keywords = [
     "drf",
     "fastapi",
     "sqlalchemy",
-    "orjson",
+    "json",
 ]
 classifiers = [
-    "Development Status :: 4 - Beta",
+    "Development Status :: 5 - Production/Stable",
     "Framework :: Django",
+    "Framework :: Django :: 4.2",
+    "Framework :: Django :: 5.2",
+    "Framework :: Django :: 6.0",
     "Framework :: FastAPI",
     "Intended Audience :: Developers",
     "License :: OSI Approved :: MIT License",
@@ -43,26 +46,27 @@ classifiers = [
 ]
 # The core package has no hard runtime dependencies. Each helper pulls only
 # what it needs via an extra, so a REST/SQLAlchemy user never installs Django
-# or strawberry, and a GraphQL user never installs orjson.
+# or strawberry, and a GraphQL user never installs meteorjson.
 dependencies = []
 
 [project.optional-dependencies]
 # GraphQL: fast_path / FastPathExtension and the fast_strawberry_django wrapper.
 graphql = [
-    "strawberry-graphql>=0.200",
-    "strawberry-graphql-django>=0.20",
+    "strawberry-graphql>=0.264",
+    "strawberry-graphql-django>=0.60",
     "Django>=4.2",
 ]
 # Read-only REST serialization (fastberry.rest) on the Django ORM / DRF.
 # Needs Django and a fast JSON encoder.
+# TODO: back to orjson once a fixed release is out (see fastberry/rest.py).
 rest = [
-    "orjson>=3.9",
+    "meteorjson>=3.13,<4",
     "Django>=4.2",
 ]
 # Read-only REST serialization on the SQLAlchemy ORM instead of Django (e.g.
-# FastAPI). No Django; still needs orjson for encoding.
+# FastAPI). No Django; still needs meteorjson for encoding.
 sqlalchemy = [
-    "orjson>=3.9",
+    "meteorjson>=3.13,<4",
     "SQLAlchemy>=2.0",
 ]
 # Static analysis: Ruff (lint + format) and mypy (type check).
@@ -73,11 +77,12 @@ lint = [
 dev = [
     "pytest>=8.0",
     "pytest-cov>=5.0",
-    "strawberry-graphql[debug-server]>=0.200",
-    "strawberry-graphql-django>=0.20",
+    "strawberry-graphql[debug-server]>=0.264",
+    "strawberry-graphql-django>=0.60",
     "djangorestframework>=3.14",
-    "orjson>=3.9",
-    "SQLAlchemy>=2.0",
+    "meteorjson>=3.13,<4",
+    "SQLAlchemy[asyncio]>=2.0",
+    "aiosqlite>=0.20",
     "ruff>=0.6",
     "mypy>=1.11",
     "nox>=2024.4",
@@ -90,6 +95,7 @@ dev = [
 Homepage = "https://github.com/davidsarosi92/fastberry"
 Repository = "https://github.com/davidsarosi92/fastberry"
 Issues = "https://github.com/davidsarosi92/fastberry/issues"
+Changelog = "https://github.com/davidsarosi92/fastberry/blob/master/CHANGELOG.md"
 
 [tool.pytest.ini_options]
 pythonpath = ["src", "tests"]
@@ -165,6 +171,7 @@ include = [
     "/src",
     "/tests",
     "/README.md",
+    "/CHANGELOG.md",
     "/LICENSE",
 ]
 exclude = [

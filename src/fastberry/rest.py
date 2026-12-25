@@ -10,7 +10,7 @@ The fix: declare the output shape once, and at serialization time
 
 - fetch each level with a single column-projected query (no model instances),
 - assemble the tree in Python via indexed dicts (no N+1),
-- encode with ``orjson``.
+- encode with ``meteorjson``.
 
 This is read-only by design. Validation / writes stay with DRF / Pydantic /
 your ORM — this only replaces the read path, where the cost is.
@@ -22,7 +22,7 @@ that SQLAlchemy needs a session::
 
     # Django (uses Model.objects):
     HouseRest.serialize(House.objects.all())
-    HouseRest.serialize_json(House.objects.all())          # bytes (orjson)
+    HouseRest.serialize_json(House.objects.all())          # bytes
 
     # SQLAlchemy (pass a session; optionally a select() to filter/order):
     HouseRest.serialize(session=session)                   # all rows
@@ -47,21 +47,30 @@ Schema declaration is identical for both::
             model = Space
             fields = ["id", "name"]
 
-Supported relations: forward foreign key (single) and reverse foreign key /
-one-to-many (``many=True``). ManyToMany is not handled.
+Supported relations: forward foreign key / one-to-one (nested object), reverse
+foreign key (nested list) and reverse one-to-one (nested object or ``None``).
+Whether a list or an object is emitted follows the relation itself. Many-to-many
+is available as capped ``{"id", "label"}`` lists via :class:`M2MLabels` (Django).
 """
 
+import base64
 from collections.abc import Callable, Iterable, Sequence
+from datetime import timedelta
 from decimal import Decimal
 from typing import Any, ClassVar, cast
 
 from fastberry.rest_backends import Backend, ModelSpec, get_backend, introspect
 
 try:
-    import orjson
+    # TODO: go back to orjson as soon as a fixed release is out. Up to 3.13.0 its
+    # dumps() has unpatched memory-safety bugs (CVE-2026-111186, CVE-2026-120506).
+    # meteorjson is Trail of Bits' patched fork with the same API, maintained until
+    # 2027-05-31. To switch: this import, the extras in pyproject.toml, the tests.
+    import meteorjson as orjson
 except ImportError as _exc:  # pragma: no cover - exercised via install extras
     raise ImportError(
-        "fastberry.rest requires orjson. Install it with: pip install 'fastberry[rest]'"
+        "fastberry.rest requires meteorjson. Install it with: pip install 'fastberry[rest]' "
+        "(Django) or pip install 'fastberry[sqlalchemy]' (SQLAlchemy)"
     ) from _exc
 
 __all__ = [
@@ -75,12 +84,43 @@ __all__ = [
 ]
 
 
+def _json_default(value: Any) -> Any:
+    """Encode column values the JSON encoder has no native form for."""
+    if isinstance(value, Decimal):
+        return str(value)
+    if isinstance(value, timedelta):
+        return _iso_duration(value)
+    if isinstance(value, (bytes, bytearray, memoryview)):
+        return base64.b64encode(value).decode("ascii")
+    if isinstance(value, (set, frozenset)):
+        return list(value)
+    raise TypeError(f"fastberry.rest: cannot encode {type(value).__name__} as JSON")
+
+
+def _iso_duration(value: timedelta) -> str:
+    """ISO 8601 duration, in the same format as Django's ``DjangoJSONEncoder``."""
+    sign = "-" if value < timedelta(0) else ""
+    value = abs(value)
+    minutes, seconds = divmod(value.seconds, 60)
+    hours, minutes = divmod(minutes, 60)
+    fraction = f".{value.microseconds:06d}" if value.microseconds else ""
+    return f"{sign}P{value.days}DT{hours:02d}H{minutes:02d}M{seconds:02d}{fraction}S"
+
+
+def _dumps(data: Any) -> bytes:
+    return orjson.dumps(data, default=_json_default)
+
+
 # model class -> resolved FastRest subclass.
 _SCHEMA_REGISTRY: dict[type, "type[FastRest]"] = {}
-# model class -> zero-arg builder, for schemas that must be built lazily
-# (auto-derive needs every related model loaded, which isn't guaranteed at
-# decoration time — reverse relations from models defined later would be missed).
+# model class -> zero-arg builder. @fast_rest always builds on first lookup:
+# relations can only be introspected once every model is loaded, and the
+# decorator runs while the models module is still being imported.
 _SCHEMA_BUILDERS: dict[type, Callable[[], "type[FastRest]"]] = {}
+# Models whose columns were chosen by hand (register_schema, or fast_rest with
+# fields=/nested=). Auto-derive reuses these schemas instead of emitting every
+# column of the model.
+_CURATED: set[type] = set()
 
 
 def register_schema(model: Any, schema: "type[FastRest]") -> None:
@@ -88,21 +128,44 @@ def register_schema(model: Any, schema: "type[FastRest]") -> None:
 
     Lets a renderer (or any caller) find the schema for a model instance or
     queryset. Use this when you've written an explicit nested FastRest and
-    want it picked up automatically.
+    want it picked up automatically. Schemas auto-derived with
+    ``@fast_rest(depth=...)`` also use it wherever they reach ``model``.
     """
+    _CURATED.add(model)
+    _forget_derived_schemas()
+    _store_schema(model, schema)
+
+
+def _store_schema(model: Any, schema: "type[FastRest]") -> None:
     _SCHEMA_REGISTRY[model] = schema
     model.__fast_schema__ = schema
 
 
-def _register_lazy(model: Any, builder: "Callable[[], type[FastRest]]") -> None:
+def _register_lazy(model: Any, builder: "Callable[[], type[FastRest]]", *, curated: bool) -> None:
     """Register a builder to construct the schema on first lookup."""
+    if curated:
+        _CURATED.add(model)
+    else:
+        _CURATED.discard(model)
+    _SCHEMA_REGISTRY.pop(model, None)
     _SCHEMA_BUILDERS[model] = builder
+    _forget_derived_schemas()
+
+
+def _forget_derived_schemas() -> None:
+    """Drop resolved auto-derived schemas, so they are rebuilt on next lookup.
+
+    A schema derived before a curated one was registered would otherwise keep
+    emitting the columns that the curated schema leaves out.
+    """
+    for model in [m for m in _SCHEMA_REGISTRY if m not in _CURATED]:
+        del _SCHEMA_REGISTRY[model]
 
 
 def get_schema_for_model(model: Any) -> "type[FastRest] | None":
     """Return the FastRest for ``model``, or ``None``.
 
-    Resolves and caches a lazily-registered (auto-derived) schema on first use.
+    Builds and caches the schema of a ``@fast_rest`` model on first use.
     """
     schema = _SCHEMA_REGISTRY.get(model)
     if schema is not None:
@@ -110,7 +173,7 @@ def get_schema_for_model(model: Any) -> "type[FastRest] | None":
     builder = _SCHEMA_BUILDERS.get(model)
     if builder is not None:
         schema = builder()
-        register_schema(model, schema)
+        _store_schema(model, schema)
         return schema
     return None
 
@@ -128,8 +191,9 @@ class LabelRef:
 
     ``label`` is a field path on the related model (default ``"name"``),
     projected via a spanning ``.values()`` lookup — no extra query, no instance.
-    A null FK serializes to ``None``. ``relation`` defaults to the attribute the
-    marker is assigned to::
+    ``id`` is the stored FK value, i.e. the related pk unless the FK sets
+    ``to_field``. A null FK serializes to ``None``. Django backend only.
+    ``relation`` defaults to the attribute the marker is assigned to::
 
         class StockRest(FastRest):
             category = LabelRef(label="name")          # -> {"id":3,"label":"Beers"}
@@ -220,23 +284,25 @@ class _M2MLabelSpec:
 class _NestedSpec:
     """Resolved metadata for one nested relation on a schema."""
 
-    __slots__ = ("attr", "child_fk_attname", "fk_attname", "forward", "many", "schema")
+    __slots__ = ("attr", "forward", "local_col", "many", "remote_col", "schema")
 
     def __init__(
         self,
         attr: str,
         schema: "type[FastRest]",
+        *,
         many: bool,
         forward: bool,
-        fk_attname: str | None,
-        child_fk_attname: str | None,
+        local_col: str,
+        remote_col: str,
     ) -> None:
         self.attr = attr
         self.schema = schema
         self.many = many
         self.forward = forward
-        self.fk_attname = fk_attname  # forward: fk col on this model
-        self.child_fk_attname = child_fk_attname  # reverse: fk col on the child model
+        # The two sides of the join: this model's column = the nested model's.
+        self.local_col = local_col
+        self.remote_col = remote_col
 
 
 class FastRestMeta(type):
@@ -273,6 +339,10 @@ class FastRestMeta(type):
         exprs: list[_ExprSpec] = []
         m2m_labels: list[_M2MLabelSpec] = []
         for attr, value in list(namespace.items()):
+            if isinstance(value, (LabelRef, Expr, M2MLabels)) and not cls._backend.supports_markers:
+                raise TypeError(
+                    f"{name}.{attr}: {type(value).__name__} is only supported on Django models"
+                )
             if isinstance(value, LabelRef):
                 relation = value.relation or attr
                 fk = spec.forward_by_attr.get(relation)
@@ -296,8 +366,7 @@ class FastRestMeta(type):
                 rel = spec.m2m_by_attr.get(relation)
                 if rel is None:
                     raise TypeError(
-                        f"{name}.{attr}: M2MLabels target {relation!r} is not a many-to-many "
-                        f"field (or the backend does not support m2m)"
+                        f"{name}.{attr}: M2MLabels target {relation!r} is not a many-to-many field"
                     )
                 m2m_labels.append(
                     _M2MLabelSpec(out_attr=attr, rel=rel, label_path=value.label, cap=value.cap)
@@ -307,31 +376,31 @@ class FastRestMeta(type):
                     fk = spec.forward_by_attr[attr]
                     nested.append(
                         _NestedSpec(
-                            attr=attr,
-                            schema=value.__class__,
+                            attr,
+                            value.__class__,
                             many=False,
                             forward=True,
-                            fk_attname=fk.fk_col,
-                            child_fk_attname=None,
+                            local_col=fk.fk_col,
+                            remote_col=fk.target_col,
                         )
                     )
                 elif attr in spec.reverse_by_attr:
                     rev = spec.reverse_by_attr[attr]
                     nested.append(
                         _NestedSpec(
-                            attr=attr,
-                            schema=value.__class__,
-                            many=True,
+                            attr,
+                            value.__class__,
+                            many=rev.many,
                             forward=False,
-                            fk_attname=None,
-                            child_fk_attname=rev.child_fk_col,
+                            local_col=rev.parent_col,
+                            remote_col=rev.child_fk_col,
                         )
                     )
                 else:
-                    raise TypeError(
-                        f"{name}.{attr}: unsupported relation (only forward FK and "
-                        f"reverse FK / one-to-many are supported)"
+                    reason = spec.unsupported.get(
+                        attr, f"{model.__name__} has no such foreign key or reverse relation"
                     )
+                    raise TypeError(f"{name}.{attr}: unsupported relation: {reason}")
         cls._nested = nested
         cls._label_refs = label_refs
         cls._exprs = exprs
@@ -354,6 +423,7 @@ class FastRest(metaclass=FastRestMeta):
 
     def __init__(self, many: bool = False) -> None:
         # Instances act as nested-relation markers in a parent schema body.
+        # ``many`` documents intent; the relation itself decides the shape.
         self.many = many
 
     # --- public API ---------------------------------------------------------
@@ -364,29 +434,45 @@ class FastRest(metaclass=FastRestMeta):
 
         ``source`` is a Django queryset, a SQLAlchemy ``select()``, or ``None``
         for all rows. SQLAlchemy models also require ``session``.
+
+        On Django, nested levels are read from the database that ``source`` was
+        tied to with ``.using()``.
         """
-        return cls._collect(source=source, session=session)
+        return cls._collect(source=source, session=cls._backend.session_for(source, session))
 
     @classmethod
     def serialize_json(cls, source: Any = None, *, session: Any = None) -> bytes:
-        """Serialize directly to JSON bytes via orjson."""
-        return orjson.dumps(cls._collect(source=source, session=session))
+        """Serialize directly to JSON bytes via meteorjson."""
+        return _dumps(
+            cls._collect(source=source, session=cls._backend.session_for(source, session))
+        )
 
     @classmethod
     def serialize_obj(cls, obj: Any, *, session: Any = None) -> dict[str, Any] | None:
         """Serialize a single model instance to one dict.
 
         Convenience for detail endpoints. Internally reuses the list path on a
-        one-row fetch so all the nesting/typing logic is shared.
+        one-row fetch so all the nesting/typing logic is shared. The row is read
+        back through the model's default manager, so the result is ``None`` if
+        that manager filters it out.
         """
+        if cls._spec.composite_pk:
+            raise TypeError(
+                f"{cls.__name__}: {cls._model.__name__} has a composite primary key; "
+                f"use serialize() with a query that selects the row instead."
+            )
         pk_val = getattr(obj, cls._pk_name)
-        rows = cls._collect(where_col=cls._pk_name, where_values=[pk_val], session=session)
+        rows = cls._collect(
+            where_col=cls._pk_name,
+            where_values=[pk_val],
+            session=cls._backend.session_for(obj, session),
+        )
         return rows[0] if rows else None
 
     @classmethod
     def serialize_obj_json(cls, obj: Any, *, session: Any = None) -> bytes:
         """Serialize a single model instance directly to JSON bytes."""
-        return orjson.dumps(cls.serialize_obj(obj, session=session))
+        return _dumps(cls.serialize_obj(obj, session=session))
 
     # --- internals ----------------------------------------------------------
 
@@ -402,32 +488,25 @@ class FastRest(metaclass=FastRestMeta):
     ) -> list[dict[str, Any]]:
         pk = cls._pk_name
 
-        # Columns we must fetch: declared scalars, pk (for joins), forward FK
-        # ids (for forward nesting), and any keys the caller asked us to keep
-        # (e.g. the reverse fk used for grouping).
-        value_fields = set(cls._declared_fields)
-        value_fields.add(pk)
-        for spec in cls._nested:
-            if spec.forward and spec.fk_attname is not None:
-                value_fields.add(spec.fk_attname)
+        # Columns we must fetch: declared scalars, pk, our side of each nested
+        # join, and any keys the caller asked us to keep (its side of the join).
+        # Kept in order, so that keys come out in the order they were declared.
+        value_fields = [*cls._declared_fields, pk]
+        value_fields += [spec.local_col for spec in cls._nested]
         # LabelRef: project the fk id (for {"id"}) + the spanning label column.
         for lr in cls._label_refs:
-            value_fields.add(lr.fk_attname)
-            value_fields.add(lr.label_col)
+            value_fields += [lr.fk_attname, lr.label_col]
         # Expr: list the annotation alias so .values() actually selects it.
-        for e in cls._exprs:
-            value_fields.add(e.out_attr)
-        # M2MLabels need the parent pk to group the through-table rows on.
-        if cls._m2m_labels:
-            value_fields.add(pk)
-        value_fields.update(extra_keep)
+        value_fields += [e.out_attr for e in cls._exprs]
+        value_fields += extra_keep
+        columns = list(dict.fromkeys(value_fields))
 
         # Expr: computed by the DB via .annotate(), read back by its output name.
         annotations = {e.out_attr: e.expression for e in cls._exprs} or None
 
         rows = cls._backend.fetch(
             cls._model,
-            list(value_fields),
+            columns,
             where_col=where_col,
             where_values=where_values,
             source=source,
@@ -450,14 +529,14 @@ class FastRest(metaclass=FastRestMeta):
                     None if fk_id is None else {"id": fk_id, "label": row.get(lr.label_col)}
                 )
 
-        for spec in cls._nested:
-            if spec.forward:
-                cls._attach_forward(rows, spec, session)
-            else:
-                cls._attach_reverse(rows, spec, session)
-
         for m in cls._m2m_labels:
             cls._attach_m2m_labels(rows, m, session)
+
+        # Read every join key first: a nested attribute may overwrite a column
+        # that another relation still joins on.
+        keys = [[r[spec.local_col] for r in rows] for spec in cls._nested]
+        for spec, local_keys in zip(cls._nested, keys, strict=True):
+            cls._attach_nested(rows, spec, local_keys, session)
 
         # Strip helper columns we added but the caller did not declare/request.
         declared = set(cls._declared_fields) | {s.attr for s in cls._nested} | set(extra_keep)
@@ -491,58 +570,35 @@ class FastRest(metaclass=FastRestMeta):
                 r[m.out_attr] = items
 
     @classmethod
-    def _attach_forward(cls, rows: list[dict[str, Any]], spec: _NestedSpec, session: Any) -> None:
+    def _attach_nested(
+        cls, rows: list[dict[str, Any]], spec: _NestedSpec, local_keys: list[Any], session: Any
+    ) -> None:
+        """Fetch one nested relation for all ``rows`` with one query, and attach it."""
         sub = spec.schema
-        fk = spec.fk_attname
-        # forward spec always carries its fk column; narrow for the type checker
-        assert fk is not None  # noqa: S101
-        ids = {r[fk] for r in rows if r.get(fk) is not None}
-
-        index = {}
-        if ids:
-            sub_pk = sub._pk_name
-            sub_rows = sub._collect(
-                where_col=sub_pk,
-                where_values=ids,
-                session=session,
-                extra_keep=(sub_pk,),
-            )
-            for sr in sub_rows:
-                index[sr[sub_pk]] = sr
-            # Drop the helper pk if the child didn't declare it.
-            if sub_pk not in sub._declared_fields:
-                for sr in sub_rows:
-                    sr.pop(sub_pk, None)
-
-        for r in rows:
-            r[spec.attr] = index.get(r.get(fk))
-
-    @classmethod
-    def _attach_reverse(cls, rows: list[dict[str, Any]], spec: _NestedSpec, session: Any) -> None:
-        sub = spec.schema
-        child_fk = spec.child_fk_attname
-        # reverse spec always carries the child fk column; narrow for the type checker
-        assert child_fk is not None  # noqa: S101
-        parent_pk = cls._pk_name
-        parent_ids = [r[parent_pk] for r in rows]
+        remote = spec.remote_col
+        wanted = {k for k in local_keys if k is not None}
 
         groups: dict[Any, list[dict[str, Any]]] = {}
-        if parent_ids:
-            child_rows = sub._collect(
-                where_col=child_fk,
-                where_values=parent_ids,
+        if wanted:
+            sub_rows = sub._collect(
+                where_col=remote,
+                where_values=wanted,
                 session=session,
-                extra_keep=(child_fk,),
+                extra_keep=(remote,),
             )
-            for cr in child_rows:
-                groups.setdefault(cr[child_fk], []).append(cr)
-            # Drop the grouping fk if the child didn't declare it.
-            if child_fk not in sub._declared_fields:
-                for cr in child_rows:
-                    cr.pop(child_fk, None)
+            for sr in sub_rows:
+                groups.setdefault(sr[remote], []).append(sr)
+            # Drop the join key if the child didn't declare it.
+            if remote not in sub._declared_fields:
+                for sr in sub_rows:
+                    sr.pop(remote, None)
 
-        for r in rows:
-            r[spec.attr] = groups.get(r[parent_pk], [])
+        for row, key in zip(rows, local_keys, strict=True):
+            found = groups.get(key, [])
+            if spec.many:
+                row[spec.attr] = found
+            else:
+                row[spec.attr] = found[0] if found else None
 
 
 # --- @fast_rest decorator + auto-derive -------------------------------------
@@ -559,8 +615,11 @@ def _build_auto_schema(model: Any, depth: int, _seen: frozenset[Any]) -> "type[F
 
     ``depth`` controls how many relation levels to expand:
       - depth == 0: scalars + FK ids only, no nested objects.
-      - depth >= 1: also expand forward FKs and reverse FK sets one level,
+      - depth >= 1: also expand forward and reverse relations one level,
         recursing with depth - 1.
+
+    A related model with a curated schema (see ``_CURATED``) is emitted through
+    that schema as it is, so columns left out there stay out here too.
 
     ``_seen`` guards against cycles (a model already on the current path is not
     re-expanded; it falls back to its FK id / is skipped).
@@ -580,19 +639,24 @@ def _build_auto_schema(model: Any, depth: int, _seen: frozenset[Any]) -> "type[F
             if fk.related_model in next_seen:
                 fields.append(fk.fk_col)  # avoid cycle: keep the id
                 continue
-            sub = _build_auto_schema(fk.related_model, depth - 1, next_seen)
+            sub = _nested_auto_schema(fk.related_model, depth - 1, next_seen)
             namespace[fk.attr] = sub(many=False)
-        # Reverse FK relations -> nested list (skip if it would cycle).
+        # Reverse relations -> nested list / object (skip if it would cycle).
         for rev in spec.reverse_fks:
             if rev.child_model in next_seen:
                 continue
-            sub = _build_auto_schema(rev.child_model, depth - 1, next_seen)
-            namespace[rev.accessor] = sub(many=True)
+            sub = _nested_auto_schema(rev.child_model, depth - 1, next_seen)
+            namespace[rev.accessor] = sub(many=rev.many)
 
     Meta = type("Meta", (), {"model": model, "fields": fields})
     namespace["Meta"] = Meta
     name = f"_Auto{model.__name__}Rest"
     return FastRestMeta(name, (FastRest,), namespace)
+
+
+def _nested_auto_schema(model: Any, depth: int, seen: frozenset[Any]) -> "type[FastRest]":
+    curated = get_schema_for_model(model) if model in _CURATED else None
+    return curated if curated is not None else _build_auto_schema(model, depth, seen)
 
 
 def fast_rest(
@@ -617,11 +681,11 @@ def fast_rest(
         @fast_rest(fields=["id", "title", "amount"])
         class Stock(models.Model): ...
 
-        @fast_rest(
+        # in a schemas module, once the models are loaded:
+        fast_rest(
             fields=["id", "name", "address"],
             nested={"spaces": SpaceRest},   # SpaceRest is a FastRest subclass
-        )
-        class House(models.Model): ...
+        )(House)
 
     Auto-derive — build the schema from the model's fields/relations::
 
@@ -630,34 +694,32 @@ def fast_rest(
 
     With ``depth``, FKs become nested objects and reverse-FK sets become nested
     lists, recursively, down to ``depth`` levels (cycles are broken by falling
-    back to the FK id). ``depth=0`` emits scalars + FK ids only.
+    back to the FK id). ``depth=0`` emits scalars + FK ids only. Without any
+    argument, all concrete fields are emitted, with FKs as ids.
 
-    Security note: auto-derive emits *every* field at each expanded level. On
-    models with sensitive columns, prefer the explicit ``fields`` form.
+    The schema is built on first use, not at decoration time, so the decorator
+    is safe in ``models.py``. A wrong field name therefore surfaces on the first
+    lookup rather than at import.
+
+    Security note: auto-derive emits *every* field at each expanded level, except
+    on related models that have an explicit schema of their own (the ``fields``
+    form or :func:`register_schema`), which is reused. Give models with sensitive
+    columns an explicit schema.
     """
 
-    def wrap(model):
-        if depth is not None and (fields is not None or nested is not None):
-            raise TypeError("fast_rest: use either depth= or fields=/nested=, not both")
+    if depth is not None and (fields is not None or nested is not None):
+        raise TypeError("fast_rest: use either depth= or fields=/nested=, not both")
 
-        if depth is not None:
-            # Build lazily: auto-derive must see all related models, which may
-            # not be loaded yet when this decorator runs at import time.
-            _register_lazy(model, lambda: _build_auto_schema(model, depth, frozenset()))
-        else:
+    def wrap(model: Any) -> Any:
+        def build() -> "type[FastRest]":
+            if depth is not None:
+                return _build_auto_schema(model, depth, frozenset())
             schema_fields = fields if fields is not None else _concrete_field_names(model)
-            namespace = {}
-            if nested:
-                for attr, sub in nested.items():
-                    namespace[attr] = sub(many=_is_to_many(model, attr))
+            namespace: dict[str, Any] = {attr: sub() for attr, sub in (nested or {}).items()}
             namespace["Meta"] = type("Meta", (), {"model": model, "fields": list(schema_fields)})
-            schema = FastRestMeta(f"_FastRest{model.__name__}", (FastRest,), namespace)
-            register_schema(model, schema)
+            return FastRestMeta(f"_FastRest{model.__name__}", (FastRest,), namespace)
+
+        _register_lazy(model, build, curated=fields is not None or nested is not None)
         return model
 
     return wrap if _cls is None else wrap(_cls)
-
-
-def _is_to_many(model: Any, attr: str) -> bool:
-    """True if ``attr`` on ``model`` is a reverse FK / to-many relation."""
-    return attr in introspect(model).reverse_by_attr

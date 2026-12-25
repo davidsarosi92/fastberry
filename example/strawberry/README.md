@@ -26,12 +26,12 @@ Then open http://localhost:8000/ for the GraphiQL playground.
 
 ## Run locally
 
-From the repo root, install the package (base install is enough — pure
-Strawberry needs neither the `rest` nor the `graphql` extra) and this example's
-deps:
+From the repo root, install the package with the `graphql` extra (`fast_path`
+lives next to the strawberry-django helpers, so it needs Django importable even
+though this example never uses it) and this example's deps:
 
 ```bash
-pip install -e .
+pip install -e '.[graphql]'
 pip install -r example/strawberry/requirements.txt
 ```
 

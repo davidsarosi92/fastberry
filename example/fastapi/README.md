@@ -32,6 +32,18 @@ Endpoints:
 - `GET /houses/{id}` — single instance (`serialize_obj_json`)
 - `GET /stocks` — stocks with nested product
 
+## Async sessions
+
+`fastberry.rest` is synchronous. With an `AsyncSession`, run it through
+`run_sync`, which hands the function a regular `Session`:
+
+```python
+@app.get("/houses")
+async def houses(session: AsyncSession = Depends(get_async_session)):
+    body = await session.run_sync(lambda s: HouseRest.serialize_json(session=s))
+    return Response(content=body, media_type="application/json")
+```
+
 ## Run with docker-compose
 
 ```bash
