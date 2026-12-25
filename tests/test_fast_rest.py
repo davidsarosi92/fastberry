@@ -4,9 +4,9 @@ Reuses the relational tree from test_rest.py's app (rest_test_app) but defines
 its own models to keep decorator side effects isolated.
 """
 
+import json
 from decimal import Decimal
 
-import orjson
 import pytest
 from django.db import connection, models
 
@@ -77,6 +77,8 @@ def test_explicit_fields_registered():
     schema = get_schema_for_model(Brand)
     assert schema is not None
     assert Brand.__fast_schema__ is schema
+    # built once, then cached
+    assert get_schema_for_model(Brand) is schema
 
 
 def test_explicit_fields_only_emits_declared():
@@ -162,4 +164,61 @@ def test_serialize_obj():
     schema = get_schema_for_model(Brand)
     obj = Brand.objects.first()
     assert schema.serialize_obj(obj) == {"id": 1, "name": "Acme"}
-    assert orjson.loads(schema.serialize_obj_json(obj))["name"] == "Acme"
+    assert json.loads(schema.serialize_obj_json(obj))["name"] == "Acme"
+
+
+# --- curated schemas inside an auto-derived tree ----------------------------
+
+
+def _curated_models(prefix):
+    """An owner -> gadget pair (gadget has a secret), created per test."""
+    meta = {"Meta": type("Meta", (), {"app_label": "rest_test_app"}), "__module__": __name__}
+    owner = type(
+        f"{prefix}Owner",
+        (models.Model,),
+        {
+            "name": models.CharField(max_length=10),
+            "secret": models.CharField(max_length=10),
+            **meta,
+        },
+    )
+    gadget = type(
+        f"{prefix}Gadget",
+        (models.Model,),
+        {"owner": models.ForeignKey(owner, on_delete=models.CASCADE), **meta},
+    )
+    return owner, gadget
+
+
+def _nested_fields(model, attr):
+    schema = get_schema_for_model(model)
+    return next(n for n in schema._nested if n.attr == attr).schema._declared_fields
+
+
+def test_auto_derive_reuses_explicit_fast_rest_fields():
+    owner, gadget = _curated_models("CurA")
+    fast_rest(depth=1)(gadget)
+    fast_rest(fields=["id", "name"])(owner)
+    assert _nested_fields(gadget, "owner") == ["id", "name"]
+
+
+def test_auto_derive_reuses_schema_registered_after_first_lookup():
+    owner, gadget = _curated_models("CurB")
+    fast_rest(depth=1)(gadget)
+    assert "secret" in _nested_fields(gadget, "owner")  # derived, nothing curated yet
+
+    class OwnerSchema(FastRest):
+        class Meta:
+            model = owner
+            fields = ["name"]
+
+    register_schema(owner, OwnerSchema)
+    assert _nested_fields(gadget, "owner") == ["name"]
+
+
+def test_bare_fast_rest_does_not_cut_off_derivation():
+    # No fields= means nothing was curated: the tree is expanded as usual.
+    owner, gadget = _curated_models("CurC")
+    fast_rest(depth=1)(gadget)
+    fast_rest(owner)
+    assert _nested_fields(gadget, "owner") == ["id", "name", "secret"]

@@ -173,8 +173,18 @@ def test_no_n_plus_one(db_data):
 
 
 def test_serialize_json_bytes(db_data):
-    import orjson
+    import json
 
     body = ProductSchema.serialize_json(Product.objects.order_by("id"))
     assert isinstance(body, bytes)
-    assert orjson.loads(body)[0]["name"] == "Vodka"
+    assert json.loads(body)[0]["name"] == "Vodka"
+
+
+def test_keys_follow_declaration_order():
+    class Reordered(FastRest):
+        class Meta:
+            model = Product
+            fields = ["ean", "name", "id"]
+
+    Product.objects.create(name="Order", ean="9")
+    assert list(Reordered.serialize(Product.objects.all())[0]) == ["ean", "name", "id"]

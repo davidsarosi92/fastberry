@@ -6,6 +6,8 @@ backend produces the same shapes, the same query economy (no N+1), Decimal
 handling, and the session-required behaviour.
 """
 
+import asyncio
+import json
 from decimal import Decimal
 
 import pytest
@@ -20,16 +22,27 @@ from sqlalchemy import (  # noqa: E402
     create_engine,
     event,
     select,
+    union_all,
 )
 from sqlalchemy.orm import (  # noqa: E402
     DeclarativeBase,
     Mapped,
     Session,
+    aliased,
     mapped_column,
     relationship,
+    selectinload,
 )
 
-from fastberry.rest import FastRest, fast_rest, get_schema_for_model  # noqa: E402
+from fastberry.rest import (  # noqa: E402
+    Expr,
+    FastRest,
+    FastRestMeta,
+    LabelRef,
+    M2MLabels,
+    fast_rest,
+    get_schema_for_model,
+)
 
 # --- models -----------------------------------------------------------------
 
@@ -207,11 +220,9 @@ def test_no_n_plus_one(session):
 
 
 def test_serialize_json_bytes(session):
-    import orjson
-
     body = ProductSchema.serialize_json(select(Product).order_by(Product.id), session=session)
     assert isinstance(body, bytes)
-    assert orjson.loads(body)[0]["name"] == "Vodka"
+    assert json.loads(body)[0]["name"] == "Vodka"
 
 
 def test_serialize_obj(session):
@@ -277,3 +288,233 @@ def test_fast_rest_auto_derive_depth(session):
     rows = schema.serialize(session=session)
     assert rows[0]["name"] == "H1"
     assert sorted(r["label"] for r in rows[0]["rooms"]) == ["R1", "R2"]
+
+
+# --- queries passed as source -----------------------------------------------
+
+
+class Renamed(Base):
+    __tablename__ = "renamed"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    label: Mapped[str] = mapped_column("db_label", String(20))
+
+
+class RenamedSchema(FastRest):
+    class Meta:
+        model = Renamed
+        fields = ["id", "label"]
+
+
+@pytest.fixture()
+def renamed(session):
+    if not session.get(Renamed, 1):
+        session.add_all([Renamed(id=1, label="a"), Renamed(id=2, label="b")])
+        session.commit()
+    return session
+
+
+ROW_1, ROW_2 = {"id": 1, "label": "a"}, {"id": 2, "label": "b"}
+
+
+def test_attribute_named_differently_from_column(renamed):
+    assert RenamedSchema.serialize(session=renamed) == [ROW_1, ROW_2]
+    query = select(Renamed).where(Renamed.label == "b")
+    assert RenamedSchema.serialize(query, session=renamed) == [ROW_2]
+
+
+def test_order_by_stays_on_the_outer_query(renamed):
+    statements = []
+
+    def record(conn, cursor, statement, *args):
+        statements.append(statement)
+
+    event.listen(renamed.bind, "before_cursor_execute", record)
+    try:
+        query = select(Renamed).order_by(Renamed.id.desc()).limit(5)
+        assert RenamedSchema.serialize(query, session=renamed) == [ROW_2, ROW_1]
+    finally:
+        event.remove(renamed.bind, "before_cursor_execute", record)
+    assert statements[0].count("SELECT") == 1
+
+
+@pytest.mark.parametrize(
+    "build",
+    [
+        lambda s: select(aliased(Renamed)).limit(5),
+        lambda s: union_all(
+            select(Renamed).where(Renamed.id == 1), select(Renamed).where(Renamed.id == 2)
+        ),
+        lambda s: s.query(Renamed),
+        lambda s: select(Renamed).distinct(),
+        lambda s: select(Renamed.id),
+    ],
+    ids=["aliased", "union", "legacy-query", "distinct", "columns"],
+)
+def test_supported_query_forms(renamed, build):
+    rows = RenamedSchema.serialize(build(renamed), session=renamed)
+    assert sorted(rows, key=lambda r: r["id"]) == [ROW_1, ROW_2]
+
+
+def test_join_and_loader_options(session):
+    query = (
+        select(Stock)
+        .join(Stock.product)
+        .where(Product.name == "Gin")
+        .options(selectinload(Stock.product))
+    )
+    assert [r["title"] for r in StockSchema.serialize(query, session=session)] == ["B"]
+
+
+@pytest.mark.parametrize("source", [[], Product, "SELECT 1"], ids=["list", "class", "string"])
+def test_non_query_source_is_rejected(session, source):
+    # Used to be ignored, returning every row of the table.
+    with pytest.raises(TypeError, match="expected a select"):
+        ProductSchema.serialize(source, session=session)
+
+
+def test_select_of_another_model_is_rejected(session):
+    with pytest.raises(TypeError, match="does not select from Product"):
+        ProductSchema.serialize(select(House), session=session)
+
+
+def test_large_parent_sets_are_split(session, monkeypatch):
+    whole = HouseSchema.serialize(session=session)
+    monkeypatch.setattr("fastberry.rest_backends._IN_CHUNK", 1)
+    assert HouseSchema.serialize(session=session) == whole
+
+
+# --- async ------------------------------------------------------------------
+
+
+def test_async_session_is_rejected_with_a_hint():
+    from sqlalchemy.ext.asyncio import AsyncSession
+
+    with pytest.raises(TypeError, match="run_sync"):
+        ProductSchema.serialize(session=AsyncSession())
+
+
+def test_run_sync_recipe():
+    pytest.importorskip("aiosqlite")
+    from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
+
+    async def main():
+        engine = create_async_engine("sqlite+aiosqlite://")
+        async with engine.begin() as conn:
+            await conn.run_sync(Base.metadata.create_all)
+        async with AsyncSession(engine) as s:
+            s.add(Product(name="Rum", ean="333"))
+            await s.commit()
+            body = await s.run_sync(lambda sync: ProductSchema.serialize_json(session=sync))
+        await engine.dispose()
+        return json.loads(body)
+
+    assert asyncio.run(main()) == [{"id": 1, "name": "Rum", "ean": "333"}]
+
+
+# --- relation shapes --------------------------------------------------------
+
+
+class Country(Base):
+    __tablename__ = "country"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    code: Mapped[str] = mapped_column(String(2), unique=True)
+    capital: Mapped["Capital"] = relationship(back_populates="country", uselist=False)
+    big_cities: Mapped[list["City"]] = relationship(
+        primaryjoin="and_(Country.code == City.country_code, City.size > 5)", viewonly=True
+    )
+    cities: Mapped[list["City"]] = relationship(back_populates="country")
+
+
+class Capital(Base):
+    __tablename__ = "capital"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    name: Mapped[str] = mapped_column(String(20))
+    country_id: Mapped[int] = mapped_column(ForeignKey("country.id"))
+    country: Mapped[Country] = relationship(back_populates="capital")
+
+
+class City(Base):
+    __tablename__ = "city"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    size: Mapped[int]
+    # references a unique column, not the pk
+    country_code: Mapped[str] = mapped_column(ForeignKey("country.code"))
+    country: Mapped[Country] = relationship(back_populates="cities")
+
+
+class Pair(Base):
+    __tablename__ = "pair"
+    a: Mapped[int] = mapped_column(primary_key=True)
+    b: Mapped[int] = mapped_column(primary_key=True)
+
+
+class CitySchema(FastRest):
+    class Meta:
+        model = City
+        fields = ["size"]
+
+
+def test_non_pk_target_and_one_to_one(session):
+    session.add_all(
+        [
+            Country(
+                id=7, code="HU", capital=Capital(id=70, name="Budapest"), cities=[City(size=9)]
+            ),
+            Country(id=8, code="AT"),
+        ]
+    )
+    session.commit()
+    schema = fast_rest(depth=1)(Country) and get_schema_for_model(Country)
+    rows = schema.serialize(select(Country).order_by(Country.id), session=session)
+    assert rows[0]["capital"]["name"] == "Budapest"
+    assert [c["size"] for c in rows[0]["cities"]] == [9]
+    assert (rows[1]["capital"], rows[1]["cities"]) == (None, [])
+    assert "big_cities" not in rows[0]  # not derivable, so left out
+
+    class CountrySchema(FastRest):
+        class Meta:
+            model = Country
+            fields = ["id"]
+
+    class CityWithCountry(FastRest):
+        country = CountrySchema()
+
+        class Meta:
+            model = City
+            fields = []
+
+    assert CityWithCountry.serialize(session=session) == [{"country": {"id": 7}}]
+
+
+def test_relationship_with_extra_condition_is_refused():
+    with pytest.raises(TypeError, match="single column pair"):
+
+        class S(FastRest):
+            big_cities = CitySchema(many=True)
+
+            class Meta:
+                model = Country
+                fields = ["id"]
+
+
+@pytest.mark.parametrize("marker", [LabelRef(), Expr(None), M2MLabels()])
+def test_django_only_markers_fail_at_definition(marker):
+    with pytest.raises(TypeError, match="only supported on Django"):
+        FastRestMeta(
+            "S",
+            (FastRest,),
+            {"product": marker, "Meta": type("Meta", (), {"model": Stock, "fields": ["id"]})},
+        )
+
+
+def test_composite_pk(session):
+    class S(FastRest):
+        class Meta:
+            model = Pair
+            fields = ["a", "b"]
+
+    session.add_all([Pair(a=1, b=1), Pair(a=1, b=2)])
+    session.commit()
+    assert len(S.serialize(session=session)) == 2
+    with pytest.raises(TypeError, match="composite primary key"):
+        S.serialize_obj(session.get(Pair, (1, 2)), session=session)

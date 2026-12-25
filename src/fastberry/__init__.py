@@ -10,7 +10,7 @@ Currently included:
   overhead on hot ``strawberry-django`` types (GraphQL, sync Django). Needs the
   ``graphql`` extra.
 - :mod:`fastberry.rest` — read-only nested REST serialization that assembles
-  the tree from column-projected queries and encodes with ``orjson``. Works on
+  the tree from column-projected queries and encodes with ``meteorjson``. Works on
   **Django** and **SQLAlchemy** models (the backend is chosen from the model
   class), so the same ``FastRest`` runs under Django/DRF or FastAPI/SQLAlchemy.
   Declare a ``FastRest``, or decorate a model with ``@fast_rest``; on Django,
