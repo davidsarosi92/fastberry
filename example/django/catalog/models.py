@@ -2,9 +2,9 @@
 
 Shared shape across all examples: House -> Space -> Stock -> Product.
 
-This module demonstrates the three ``@fast_rest`` styles described in the
-README, plus a hand-written ``FastRest`` registered explicitly (in
-``schemas.py``).
+This module demonstrates the three registration styles described in the
+README (auto-derive here, explicit fields here, and a hand-written ``FastRest``
+registered in ``schemas.py``).
 """
 
 from django.db import models
@@ -15,7 +15,7 @@ from fastberry.rest import fast_rest
 class Product(models.Model):
     name = models.CharField(max_length=100)
     ean = models.CharField(max_length=32)
-    # A column we do NOT want leaking through auto-derive — see Stock below.
+    # A column that must not reach any response — see ProductRest in schemas.py.
     cost_secret = models.DecimalField(max_digits=10, decimal_places=2, default=0)
 
     def __str__(self) -> str:
@@ -45,14 +45,13 @@ class Stock(models.Model):
 
 # --- fastberry.rest registration --------------------------------------------
 #
-# House: auto-derive the whole tree, expanding 3 relation levels
-# (House -> Space -> Stock -> Product). FKs become nested objects, reverse FKs
-# become nested lists. Convenient, but emits *every* field at each level.
-fast_rest(depth=3)(House)
+# House: auto-derive, expanding relations (House -> Space -> Stock). FKs become
+# nested objects, reverse FKs become nested lists. Every field of House and Space
+# is emitted; Stock has an explicit schema below, so that one is reused as it is.
+fast_rest(depth=2)(House)
 
-# Stock: explicit field list. Note we deliberately expose only product_id here,
-# not the full Product (which carries cost_secret). Use the explicit form on
-# models that have sensitive columns.
+# Stock: explicit field list, exposing product_id rather than the full Product.
+# It applies both to /stocks/ and to the stocks nested under /houses/.
 fast_rest(fields=["id", "title", "amount", "price", "product_id"])(Stock)
 
 # Product gets a hand-written nested FastRest registered in schemas.py instead,

@@ -16,7 +16,7 @@ from catalog.models import House, Product, Stock
 
 class HouseList(APIView):
     def get(self, request):
-        # House is @fast_rest(depth=3): the whole tree is fast-serialized.
+        # House is @fast_rest(depth=2): the whole tree is fast-serialized.
         return Response(House.objects.all())
 
 

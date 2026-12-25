@@ -4,7 +4,7 @@
 
 This is where fast_path earns its keep: under sync Django every field on a
 ``strawberry_django`` type goes through ``django_resolver``, which calls
-``in_async_context()`` (a raise/catch of RuntimeError, ~0.15 ms) per field.
+``in_async_context()`` (a raise/catch of RuntimeError, ~1-2 us) per field.
 ``FastPathExtension`` bypasses that. Expect a meaningful speedup on the deep
 tree. Run `python manage.py seed` first.
 """

@@ -10,7 +10,7 @@ WORKDIR /pkg
 COPY . /pkg
 
 RUN pip install --upgrade pip \
-    && pip install /pkg \
+    && pip install "/pkg[graphql]" \
     && pip install -r /pkg/example/strawberry/requirements.txt
 
 WORKDIR /pkg/example/strawberry

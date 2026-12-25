@@ -15,9 +15,11 @@ What's shown:
 
 Under **sync** Django, `strawberry-django` wraps every field resolver in
 `django_resolver`, which calls `in_async_context()` on each resolution — a
-raise/catch of `RuntimeError` costing ~0.15 ms *per field*. On a deep tree with
-thousands of fields this dominates response time, with zero extra DB work.
-`FastPathExtension` bypasses that wrapper for `fast_path`-marked types.
+raise/catch of `RuntimeError` costing a microsecond or two *per field*. On a deep
+tree with thousands of fields that adds up, with zero extra DB work.
+`FastPathExtension` bypasses the wrapper for the plain fields of
+`fast_path`-marked types; fields with resolvers, permissions, extensions or
+arguments keep going through it.
 
 ## Run with docker-compose
 
